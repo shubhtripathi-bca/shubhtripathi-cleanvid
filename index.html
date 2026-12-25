@@ -721,7 +721,7 @@
 
         <div class="editor-card">
           <div class="video-stage" id="videoStage">
-            <video id="sourceVideo" playsinline muted></video>
+            <video id="sourceVideo" playsinline></video>
                         <div id="wmBox">
               <span class="wm-label">Watermark Area</span>
               <div id="wmResize"></div>
@@ -944,11 +944,12 @@
     window.addEventListener('mouseup', () => { mode = null; });
     window.addEventListener('touchend', () => { mode = null; });
 
+                // Improved Natural Multi-Pass Blend + Feathered Edges
     function cleanRegion(rx, ry, rw, rh, w, h, type) {
-      const x0 = Math.max(1, Math.floor(rx));
-      const y0 = Math.max(1, Math.floor(ry));
-      const x1 = Math.min(w - 2, Math.ceil(rx + rw));
-      const y1 = Math.min(h - 2, Math.ceil(ry + rh));
+      const x0 = Math.max(4, Math.floor(rx));
+      const y0 = Math.max(4, Math.floor(ry));
+      const x1 = Math.min(w - 5, Math.ceil(rx + rw));
+      const y1 = Math.min(h - 5, Math.ceil(ry + rh));
       const bw = x1 - x0;
       const bh = y1 - y0;
       if (bw <= 0 || bh <= 0) return;
@@ -956,31 +957,62 @@
       if (type === 'soft') {
         ctx.save();
         ctx.beginPath();
-        ctx.rect(x0, y0, bw, bh);
+        ctx.roundRect(x0, y0, bw, bh, 10);
         ctx.clip();
-        ctx.filter = 'blur(14px)';
+        ctx.filter = 'blur(18px)';
         ctx.drawImage(workCanvas, 0, 0);
         ctx.restore();
         return;
       }
 
+      // Sample averaged 4px border ring (much cleaner than 1px)
       const img = ctx.getImageData(x0, y0, bw, bh);
       const d = img.data;
+      const pad = 4;
 
-      const top = ctx.getImageData(x0, Math.max(0, y0 - 1), bw, 1).data;
-      const bot = ctx.getImageData(x0, Math.min(h - 1, y1 + 1), bw, 1).data;
-      const left = ctx.getImageData(Math.max(0, x0 - 1), y0, 1, bh).data;
-      const right = ctx.getImageData(Math.min(w - 1, x1 + 1), y0, 1, bh).data;
+      const avgRow = (sy) => {
+        const row = ctx.getImageData(x0, Math.max(0, sy - pad), bw, pad * 2).data;
+        const out = new Float32Array(bw * 3);
+        const rows = pad * 2;
+        for (let x = 0; x < bw; x++) {
+          let r = 0, g = 0, b = 0;
+          for (let y = 0; y < rows; y++) {
+            const idx = (y * bw + x) * 4;
+            r += row[idx]; g += row[idx + 1]; b += row[idx + 2];
+          }
+          out[x * 3] = r / rows; out[x * 3 + 1] = g / rows; out[x * 3 + 2] = b / rows;
+        }
+        return out;
+      };
+
+      const avgCol = (sx) => {
+        const col = ctx.getImageData(Math.max(0, sx - pad), y0, pad * 2, bh).data;
+        const out = new Float32Array(bh * 3);
+        const cols = pad * 2;
+        for (let y = 0; y < bh; y++) {
+          let r = 0, g = 0, b = 0;
+          for (let x = 0; x < cols; x++) {
+            const idx = (y * cols + x) * 4;
+            r += col[idx]; g += col[idx + 1]; b += col[idx + 2];
+          }
+          out[y * 3] = r / cols; out[y * 3 + 1] = g / cols; out[y * 3 + 2] = b / cols;
+        }
+        return out;
+      };
+
+      const top = avgRow(y0 - 2);
+      const bot = avgRow(y1 + 2);
+      const left = avgCol(x0 - 2);
+      const right = avgCol(x1 + 2);
 
       if (type === 'color') {
-        let r = 0, g = 0, b = 0, n = 0;
+        let r = 0, g = 0, b = 0;
         for (let i = 0; i < bw; i++) {
-          r += top[i * 4] + bot[i * 4];
-          g += top[i * 4 + 1] + bot[i * 4 + 1];
-          b += top[i * 4 + 2] + bot[i * 4 + 2];
-          n += 2;
+          r += top[i * 3] + bot[i * 3];
+          g += top[i * 3 + 1] + bot[i * 3 + 1];
+          b += top[i * 3 + 2] + bot[i * 3 + 2];
         }
-        r = Math.round(r / n); g = Math.round(g / n); b = Math.round(b / n);
+        r = Math.round(r / (bw * 2)); g = Math.round(g / (bw * 2)); b = Math.round(b / (bw * 2));
         for (let i = 0; i < bw * bh; i++) {
           d[i * 4] = r; d[i * 4 + 1] = g; d[i * 4 + 2] = b; d[i * 4 + 3] = 255;
         }
@@ -988,18 +1020,27 @@
         return;
       }
 
+      // Smooth Bilinear Fill + Soft Edge Feathering
+      const feather = Math.min(8, Math.floor(Math.min(bw, bh) * 0.18));
       for (let y = 0; y < bh; y++) {
         const ty = y / (bh - 1 || 1);
+        const wy = Math.min(y, bh - 1 - y);
         for (let x = 0; x < bw; x++) {
           const tx = x / (bw - 1 || 1);
+          const wx = Math.min(x, bw - 1 - x);
+          const edgeDist = Math.min(wx, wy);
+          const alpha = edgeDist < feather ? (edgeDist / feather) : 1;
+
           const idx = (y * bw + x) * 4;
-          const tIdx = x * 4, lIdx = y * 4;
+          const tx3 = x * 3, ly3 = y * 3;
           for (let c = 0; c < 3; c++) {
-            const vTop = top[tIdx + c], vBot = bot[tIdx + c];
-            const vLeft = left[lIdx + c], vRight = right[lIdx + c];
-            const horiz = vLeft * (1 - tx) + vRight * tx;
-            const vert = vTop * (1 - ty) + vBot * ty;
-            d[idx + c] = Math.round((horiz + vert) * 0.5);
+            const horiz = left[ly3 + c] * (1 - tx) + right[ly3 + c] * tx;
+            const vert = top[tx3 + c] * (1 - ty) + bot[tx3 + c] * ty;
+            // Weight closer border more strongly
+            const dxW = Math.min(tx, 1 - tx);
+            const dyW = Math.min(ty, 1 - ty);
+            const blend = (horiz * dyW + vert * dxW) / (dxW + dyW || 1);
+            d[idx + c] = Math.round(d[idx + c] * (1 - alpha) + blend * alpha);
           }
           d[idx + 3] = 255;
         }
@@ -1007,6 +1048,7 @@
       ctx.putImageData(img, x0, y0);
     }
 
+    // Process full video WITH ORIGINAL AUDIO + Manual Download
     cleanBtn.onclick = async () => {
       if (!sourceVideo.src) return;
       cleanBtn.disabled = true;
@@ -1014,7 +1056,7 @@
       progressWrap.classList.add('active');
       progressFill.style.width = '2%';
       progressPct.textContent = '2%';
-      progressText.textContent = 'Preparing video...';
+      progressText.textContent = 'Preparing video & audio...';
 
       const w = sourceVideo.videoWidth;
       const h = sourceVideo.videoHeight;
@@ -1033,10 +1075,28 @@
       const rh = (boxRect.height + pad * 2) * scaleY;
       const modeType = removalMode.value;
 
-      const stream = workCanvas.captureStream(30);
-      let mime = 'video/webm;codecs=vp9';
+      // Capture canvas video + original video audio tracks
+      const canvasStream = workCanvas.captureStream(30);
+      const tracks = [...canvasStream.getVideoTracks()];
+      try {
+        const audioCap = sourceVideo.captureStream ? sourceVideo.captureStream() :
+                         (sourceVideo.mozCaptureStream ? sourceVideo.mozCaptureStream() : null);
+        if (audioCap) {
+          audioCap.getAudioTracks().forEach(t => tracks.push(t));
+        }
+      } catch (err) {
+        console.warn('Audio capture unavailable:', err);
+      }
+
+      const combinedStream = new MediaStream(tracks);
+      let mime = 'video/webm;codecs=vp9,opus';
+      if (!MediaRecorder.isTypeSupported(mime)) mime = 'video/webm;codecs=vp8,opus';
       if (!MediaRecorder.isTypeSupported(mime)) mime = 'video/webm';
-      const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4_000_000 });
+
+      const recorder = new MediaRecorder(combinedStream, {
+        mimeType: mime,
+        videoBitsPerSecond: 4_000_000
+      });
       const chunks = [];
       recorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
 
@@ -1058,6 +1118,7 @@
       };
 
       sourceVideo.pause();
+      sourceVideo.muted = false;
       sourceVideo.currentTime = 0;
       await new Promise((res) => { sourceVideo.onseeked = res; });
       recorder.start();
@@ -1073,11 +1134,11 @@
         const pct = Math.min(99, Math.round((sourceVideo.currentTime / (sourceVideo.duration || 1)) * 100));
         progressFill.style.width = pct + '%';
         progressPct.textContent = pct + '%';
-        progressText.textContent = 'Cleaning video frames...';
+        progressText.textContent = 'Cleaning video & keeping audio...';
         requestAnimationFrame(renderFrame);
       }
       renderFrame();
     };
-  </script>
+      </script>
 </body>
 </html>
